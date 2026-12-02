@@ -31,8 +31,13 @@ export const getPublicWatchUrl = () => {
     : `${window.location.protocol}//${window.location.hostname}${portWithColon}/w/`
 }
 
+// Extensions are stored as the file has them, and cameras and Steam's exporter write .MP4
+// or .MKV, so compare them in lower case. Paths keep the stored case: that is the name on
+// disk.
+const hasExtension = (extension, ext) => extension?.toLowerCase() === ext
+
 export const getVideoPath = (id, extension) => {
-  if (extension === '.mkv') {
+  if (hasExtension(extension, '.mkv')) {
     return `${id}-1.mp4`
   }
   return `${id}${extension}`
@@ -91,24 +96,87 @@ export const toHHMMSS = (secs) => {
 export const copyToClipboard = (textToCopy) => {
   // navigator clipboard api needs a secure context (https)
   if (navigator.clipboard && window.isSecureContext) {
-    // navigator clipboard api method'
     return navigator.clipboard.writeText(textToCopy)
-  } else {
-    // text area method
-    let textArea = document.createElement('textarea')
-    textArea.value = textToCopy
-    // make the textarea out of viewport
-    textArea.style.position = 'fixed'
-    textArea.style.left = '-999999px'
-    textArea.style.top = '-999999px'
-    document.body.appendChild(textArea)
-    textArea.focus()
-    textArea.select()
-    return new Promise((res, rej) => {
-      // here the magic happens
-      document.execCommand('copy') ? res() : rej()
-      textArea.remove()
-    })
+  }
+  // Over plain HTTP, copy from an offscreen textarea. It goes inside the open
+  // modal or menu, if there is one: a modal's focus trap pulls focus back out of
+  // anything appended to <body>, and the copy then silently copies nothing.
+  const host = document.activeElement?.closest?.('[role="presentation"], [role="dialog"]') || document.body
+  const textArea = document.createElement('textarea')
+  textArea.value = textToCopy
+  textArea.setAttribute('readonly', '')
+  textArea.style.position = 'fixed'
+  textArea.style.left = '-999999px'
+  textArea.style.top = '-999999px'
+  host.appendChild(textArea)
+  const previouslyFocused = document.activeElement
+  textArea.focus()
+  textArea.select()
+  return new Promise((res, rej) => {
+    let copied = false
+    try {
+      copied = document.execCommand('copy')
+    } catch (_) {
+      copied = false
+    }
+    textArea.remove()
+    previouslyFocused?.focus?.({ preventScroll: true })
+    copied ? res() : rej(new Error('copy failed'))
+  })
+}
+
+// Copies a share link and says whether it worked. The toast used to report
+// success even when the browser had refused the copy.
+export const copyLink = (url, alertHandler) =>
+  Promise.resolve()
+    .then(() => copyToClipboard(url))
+    .then(
+      () => alertHandler?.({ type: 'info', message: 'Link copied to clipboard', open: true }),
+      () => alertHandler?.({ type: 'error', message: "Couldn't copy the link. Your browser blocked it.", open: true }),
+    )
+
+// Saves a same-origin file through the browser's download flow.
+export const downloadFile = (url, filename = '') => {
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+}
+
+// The name a download is saved under: the title where there is one, without
+// characters a file system would refuse, plus the file's own extension.
+export const downloadName = (title, extension) => {
+  const safe = (title || '').replace(/[/\\?%*:|"<>\x00-\x1F]/g, '-').trim()
+  return safe ? `${safe}${extension || ''}` : ''
+}
+
+// What a card or modal calls a piece of media with no title: its file name.
+export const mediaTitle = (media) =>
+  media?.info?.title ||
+  (media?.path
+    ? media.path
+        .split('/')
+        .pop()
+        .replace(/\.[^/.]+$/, '')
+    : 'Untitled')
+
+// Merges what the image modal reports on close into an image from a list.
+export const applyImageUpdate = (image, update) => {
+  if (!update) return image
+  return {
+    ...image,
+    info: {
+      ...image.info,
+      ...(update.title !== undefined && { title: update.title }),
+      ...(update.description !== undefined && { description: update.description }),
+      ...(update.private !== undefined && { private: update.private }),
+    },
+    ...(update.game !== undefined && { game: update.game }),
+    ...(update.tags !== undefined && { tags: update.tags }),
+    ...(update.created_at !== undefined && { created_at: update.created_at }),
+    ...(update.uploader !== undefined && { uploader: update.uploader }),
   }
 }
 
@@ -173,7 +241,7 @@ export const getVideoUrl = (videoId, quality, extension, version) => {
     const videoPath = getVideoPath(videoId, extension)
     return withVersion(`${URL}/_content/video/${videoPath}`, version)
   }
-  return withVersion(`${URL}/api/video?id=${extension === '.mkv' ? `${videoId}&subid=1` : videoId}`, version)
+  return withVersion(`${URL}/api/video?id=${hasExtension(extension, '.mkv') ? `${videoId}&subid=1` : videoId}`, version)
 }
 
 /**
@@ -232,8 +300,14 @@ export const getImageUrl = (imageId) => {
   if (SERVED_BY === 'nginx') {
     return `${baseUrl}/_content/derived/${imageId}/image.webp`
   }
-  return `${baseUrl}/api/image?id=${imageId}`
+  return getImageApiUrl(imageId)
 }
+
+/**
+ * The full image through the API, which serves the original when there is no WebP:
+ * one that failed to encode, or is still encoding just after an upload.
+ */
+export const getImageApiUrl = (imageId) => `${getUrl()}/api/image?id=${imageId}`
 
 // Transcodes are H.264 unless an admin has switched the encoder to AV1, and nothing
 // records which one a given transcode used, so they are described as H.264. The
@@ -266,9 +340,9 @@ const describeMedia = (contentType, width, height, framerate, bitrate) => {
  * file the stored codec describes.
  */
 const getSourceMedia = (videoInfo, extension, { hasCrop, forceOriginal, hdrFormat }) => {
-  if (forceOriginal || extension === '.mkv' || !videoInfo?.codec) return null
+  if (forceOriginal || hasExtension(extension, '.mkv') || !videoInfo?.codec) return null
   // A crop is a stream copy into MP4, so it keeps the original's codec.
-  const container = extension === '.webm' && !hasCrop ? 'video/webm' : 'video/mp4'
+  const container = hasExtension(extension, '.webm') && !hasCrop ? 'video/webm' : 'video/mp4'
   const media = describeMedia(
     `${container}; codecs="${videoInfo.codec}"`,
     videoInfo.width,
@@ -341,17 +415,37 @@ const getTranscodeMedia = (videoInfo, height) => {
   return describeMedia(`video/mp4; codecs="${TRANSCODE_CODEC}"`, width, height, videoInfo.framerate)
 }
 
+const TRANSCODE_HEIGHTS = { '1080p': 1080, '720p': 720, '480p': 480 }
+
+/**
+ * Move `selected` to the quality an admin set videos to start at (ui_config's
+ * default_quality, which callers load with loadUiConfig): the best source no taller
+ * than it. Transcodes are only made
+ * below the source's height, so a video already that size or smaller keeps its
+ * source, and so does one with nothing that small yet (not transcoded).
+ */
+const applyDefaultQuality = (sources, sourceHeight, quality) => {
+  const target = TRANSCODE_HEIGHTS[quality]
+  if (!target || (sourceHeight && sourceHeight <= target)) return sources
+  const index = sources.findIndex((s) => TRANSCODE_HEIGHTS[s.label] <= target)
+  if (index < 0) return sources
+  return sources.map((s, i) => ({ ...s, selected: i === index }))
+}
+
 /**
  * Generates video sources array for Video.js player with quality options
- * Defaults to original quality, with 720p and 1080p as alternatives. Each source
+ * Defaults to original quality (or the admin's default quality), with 720p and 1080p as alternatives. Each source
  * carries a `media` description so the player can move the default to a transcode
  * when this device cannot play the original smoothly.
  * @param {string} videoId - The video ID
  * @param {Object} videoInfo - Video info object containing has_720p, has_1080p flags
  * @param {string} extension - Video file extension (e.g., '.mp4', '.mkv')
+ * @param {Object} [options]
+ * @param {boolean} [options.forceOriginal] - Only the uncut original selected (the editor)
+ * @param {string} [options.defaultQuality] - ui_config's default_quality
  * @returns {Array} Array of video sources for Video.js
  */
-export const getVideoSources = (videoId, videoInfo, extension, { forceOriginal = false } = {}) => {
+export const getVideoSources = (videoId, videoInfo, extension, { forceOriginal = false, defaultQuality } = {}) => {
   const sources = []
   const URL = getUrl()
   const SERVED_BY = getServedBy()
@@ -372,13 +466,16 @@ export const getVideoSources = (videoId, videoInfo, extension, { forceOriginal =
     )
 
   // forceOriginal bypasses the crop and the SDR copy — used by the editor so admins see
-  // the full uncut video. Otherwise the crop stands in for the original.
-  const originalUrl =
-    forceOriginal && SERVED_BY === 'nginx'
+  // the full uncut video. Otherwise the crop stands in for the original. Both nginx and
+  // Flask serve the crop at the original's own URL, so each has a separate path for the
+  // uncut file, which needs edit permission on the video.
+  const originalUrl = forceOriginal
+    ? SERVED_BY === 'nginx'
       ? `${URL}/_content/video-raw/${videoId}${extension}`
-      : hasCrop
-        ? derivedUrl('cropped', 'cropped')
-        : getVideoUrl(videoId, 'original', extension, version)
+      : `${URL}/api/video/original?id=${hasExtension(extension, '.mkv') ? `${videoId}&subid=1` : videoId}`
+    : hasCrop
+      ? derivedUrl('cropped', 'cropped')
+      : getVideoUrl(videoId, 'original', extension, version)
 
   if (hasSdr && !forceOriginal) {
     // A tone-mapped video has two sources: the SDR copy, and the HDR original (or its
@@ -446,7 +543,9 @@ export const getVideoSources = (videoId, videoInfo, extension, { forceOriginal =
     })
   }
 
-  return sources
+  // The editor always shows the original.
+  if (forceOriginal) return sources
+  return applyDefaultQuality(sources, videoInfo?.height, defaultQuality)
 }
 
 export const formatSize = (bytes) => {
@@ -507,3 +606,20 @@ export const uploaderSortKey = (uploader) => (uploader ? uploaderLabel(uploader)
 // "@username" when the account has no distinct display name.
 export const uploaderOptionLabel = (u) =>
   u.name && u.name !== u.username ? `${u.name} (@${u.username})` : `@${u.username}`
+
+// The plain-text reason a failed upload's response gives (a folder the server
+// cannot write to, say), or null. An HTML error page from nginx, or a JSON body,
+// is not worth putting in a toast.
+export const uploadErrorReason = (err) => {
+  const data = err?.response?.data
+  if (typeof data !== 'string') return null
+  const text = data.trim()
+  return text && !text.startsWith('<') ? text : null
+}
+
+// Send the file's original modified time with an upload, when the browser reports
+// one, so the server can date a file that carries no date of its own by it rather
+// than by the moment the upload finished.
+export const appendLastModified = (formData, file) => {
+  if (Number.isFinite(file?.lastModified)) formData.append('lastModified', String(file.lastModified))
+}

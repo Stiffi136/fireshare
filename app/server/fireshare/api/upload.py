@@ -1,5 +1,4 @@
 import json
-import logging
 import os
 import random
 import re
@@ -17,7 +16,7 @@ from ..models import Video
 from .. import permissions as P
 from . import api
 from .decorators import require_perm
-from .helpers import sanitize_upload_folder, secure_filename
+from .helpers import parse_client_mtime, sanitize_upload_folder, secure_filename
 from . import transcoding as _transcoding_mod
 
 
@@ -33,6 +32,58 @@ def _check_upload_size(file_size_bytes):
                 response=f'File exceeds the {limit_mb} MB upload limit for this demo.',
             )
     return None
+
+
+# A cap on totalChunks. Every chunk is one request and one file on disk, and the
+# completeness check stats every part up to totalChunks, so an unbounded value
+# lets a single request hold a worker thread for hours. 20000 chunks is still
+# 1.8 TB at the browser's 90 MB chunk size.
+MAX_CHUNKS = 20000
+
+
+def _positive_int(value, maximum=None):
+    """A positive int from form input, or None when it is missing, malformed, or out of range."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed < 1 or (maximum is not None and parsed > maximum):
+        return None
+    return parsed
+
+
+def _parse_chunk_numbers():
+    """(chunkPart, totalChunks, None) from the request form, or (None, None, a 400 Response).
+
+    Every chunked upload route goes through this, so none of them loops over a
+    client's totalChunks without the cap.
+    """
+    total_chunks = _positive_int(request.form.get('totalChunks'), MAX_CHUNKS)
+    if not total_chunks:
+        return None, None, Response(status=400, response=f'totalChunks must be between 1 and {MAX_CHUNKS}.')
+    chunk_part = _positive_int(request.form.get('chunkPart'), total_chunks)
+    if not chunk_part:
+        return None, None, Response(status=400, response='chunkPart must be between 1 and totalChunks.')
+    return chunk_part, total_chunks, None
+
+
+def _complete_chunk_set(upload_directory, check_sum, total_chunks):
+    """The paths of every part of a browser chunked upload in order, or None while any is missing.
+
+    Looks at the last part first, then stops at the first missing one. The browser
+    sends parts in order, so every request but the last costs one stat rather than
+    one per part, and no request can make the server look at more parts than have
+    actually been sent. Checking every part on every request let an anonymous
+    request with totalChunks at the cap cost 20000 lookups, which on a network
+    share can hold a worker for seconds.
+    """
+    def part(i):
+        return os.path.join(upload_directory, f"{check_sum}.part{i:04d}")
+
+    if not os.path.exists(part(total_chunks)):
+        return None
+    paths = [part(i) for i in range(1, total_chunks + 1)]
+    return paths if all(os.path.exists(p) for p in paths) else None
 
 
 def _parse_upload_metadata():
@@ -90,11 +141,14 @@ def _reject_duplicate(save_path):
     return resp
 
 
-def _launch_scan_video(save_path, config, tag_ids=None, game_id=None, title=None, uploaded_by=None):
+def _launch_scan_video(save_path, config, tag_ids=None, game_id=None, title=None, uploaded_by=None,
+                       client_mtime=None):
     """
     Launch scan-video and publish an initial transcoding-running status when
     auto-transcode is enabled so SSE subscribers can reflect upload-triggered work.
     Optionally apply tag_ids and game_id to the video after the scan completes.
+    client_mtime is the uploader's original modified time (see
+    helpers.parse_client_mtime), the recorded date when the file has none.
     """
     paths = current_app.config['PATHS']
     data_path = paths['data']
@@ -109,6 +163,8 @@ def _launch_scan_video(save_path, config, tag_ids=None, game_id=None, title=None
         cmd.append(f"--title={title}")
     if uploaded_by is not None:
         cmd.append(f"--uploaded-by={int(uploaded_by)}")
+    if client_mtime is not None:
+        cmd.append(f"--client-mtime={float(client_mtime)}")
     scan_proc = Popen(cmd, shell=False, start_new_session=True)
 
     def reap_and_cleanup():
@@ -141,12 +197,12 @@ def public_upload_video():
         try:
             config = json.load(configfile)
         except:
-            logging.error("Invalid or corrupt config file")
+            logger.error("Invalid or corrupt config file")
             return Response(status=400)
         configfile.close()
 
     if not config['app_config']['allow_public_upload']:
-        logging.warn("A public upload attempt was made but public uploading is disabled")
+        logger.warning("A public upload attempt was made but public uploading is disabled")
         return Response(status=401)
 
     upload_folder = config['app_config']['public_upload_folder_name']
@@ -164,7 +220,7 @@ def public_upload_video():
     if not filename:
         return Response(status=400)
     filetype = filename.split('.')[-1]
-    if not filetype in SUPPORTED_FILE_TYPES:
+    if filetype.lower() not in SUPPORTED_FILE_TYPES:
         return Response(status=400)
     file.seek(0, 2)
     size_err = _check_upload_size(file.tell())
@@ -183,7 +239,8 @@ def public_upload_video():
     if duplicate:
         return duplicate
     _launch_scan_video(save_path, config, *_parse_upload_metadata(),
-                       uploaded_by=_current_uploader_id())
+                       uploaded_by=_current_uploader_id(),
+                       client_mtime=parse_client_mtime(request.form.get('lastModified')))
     return Response(status=201)
 
 
@@ -194,12 +251,12 @@ def public_upload_videoChunked():
         try:
             config = json.load(configfile)
         except:
-            logging.error("Invalid or corrupt config file")
+            logger.error("Invalid or corrupt config file")
             return Response(status=400)
         configfile.close()
 
     if not config['app_config']['allow_public_upload']:
-        logging.warn("A public upload attempt was made but public uploading is disabled")
+        logger.warning("A public upload attempt was made but public uploading is disabled")
         return Response(status=401)
 
     upload_folder = config['app_config']['public_upload_folder_name']
@@ -209,10 +266,13 @@ def public_upload_videoChunked():
     if not all(key in request.files for key in required_files) or not all(key in request.form for key in required_form_fields):
         return Response(status=400)
     blob = request.files.get('blob')
-    chunkPart = int(request.form.get('chunkPart'))
-    totalChunks = int(request.form.get('totalChunks'))
+    chunkPart, totalChunks, chunk_error = _parse_chunk_numbers()
+    if chunk_error:
+        return chunk_error
     checkSum = re.sub(r'[^a-zA-Z0-9_-]', '', request.form.get('checkSum'))
-    fileSize = int(request.form.get('fileSize'))
+    fileSize = _positive_int(request.form.get('fileSize'))
+    if fileSize is None:
+        return Response(status=400, response='fileSize must be a positive integer.')
     if not checkSum:
         return Response(status=400)
     if not blob.filename or blob.filename.strip() == '' or blob.filename == 'blob':
@@ -221,7 +281,7 @@ def public_upload_videoChunked():
     if not filename:
         return Response(status=400)
     filetype = filename.split('.')[-1]  # TODO, probe filetype with fmpeg instead and remux to supporrted
-    if not filetype in SUPPORTED_FILE_TYPES:
+    if filetype.lower() not in SUPPORTED_FILE_TYPES:
         return Response(status=400)
     size_err = _check_upload_size(fileSize)
     if size_err:
@@ -243,14 +303,8 @@ def public_upload_videoChunked():
     with open(tempPath, 'wb') as f:
         f.write(blob.read())
 
-    # Check if we have all chunks
-    chunk_files = []
-    for i in range(1, totalChunks + 1):
-        chunk_path = os.path.join(upload_directory, f"{checkSum}.part{i:04d}")
-        if os.path.exists(chunk_path):
-            chunk_files.append(chunk_path)
-
-    if len(chunk_files) != totalChunks:
+    chunk_files = _complete_chunk_set(upload_directory, checkSum, totalChunks)
+    if chunk_files is None:
         return Response(status=202)
 
     save_path = os.path.join(upload_directory, filename)
@@ -272,19 +326,23 @@ def public_upload_videoChunked():
             os.remove(save_path)
             return Response(status=500, response="File size mismatch after reassembly")
 
-    except Exception:
+    except Exception as e:
         for chunk_path in chunk_files:
             if os.path.exists(chunk_path):
                 os.remove(chunk_path)
         if os.path.exists(save_path):
             os.remove(save_path)
+        if isinstance(e, PermissionError):
+            raise  # the API's PermissionError handler logs it and explains the cause
+        logger.exception(f"Could not reassemble upload {save_path}: {e}")
         return Response(status=500, response="Error reassembling file")
 
     duplicate = _reject_duplicate(save_path)
     if duplicate:
         return duplicate
     _launch_scan_video(save_path, config, *_parse_upload_metadata(),
-                       uploaded_by=_current_uploader_id())
+                       uploaded_by=_current_uploader_id(),
+                       client_mtime=parse_client_mtime(request.form.get('lastModified')))
     return Response(status=201)
 
 
@@ -368,7 +426,7 @@ def upload_video():
     if not filename:
         return Response(status=400)
     filetype = filename.split('.')[-1]
-    if not filetype in SUPPORTED_FILE_TYPES:
+    if filetype.lower() not in SUPPORTED_FILE_TYPES:
         return Response(status=400)
     file.seek(0, 2)
     size_err = _check_upload_size(file.tell())
@@ -387,7 +445,8 @@ def upload_video():
     if duplicate:
         return duplicate
     _launch_scan_video(save_path, config, *_parse_upload_metadata(),
-                       uploaded_by=_current_uploader_id())
+                       uploaded_by=_current_uploader_id(),
+                       client_mtime=parse_client_mtime(request.form.get('lastModified')))
     return Response(status=201)
 
 
@@ -414,11 +473,14 @@ def upload_videoChunked():
         return Response(status=400)
 
     blob = request.files.get('blob')
-    chunkPart = int(request.form.get('chunkPart'))
-    totalChunks = int(request.form.get('totalChunks'))
+    chunkPart, totalChunks, chunk_error = _parse_chunk_numbers()
+    if chunk_error:
+        return chunk_error
     checkSum = re.sub(r'[^a-zA-Z0-9_-]', '', request.form.get('checkSum'))
     fileName = secure_filename(request.form.get('fileName'))
-    fileSize = int(request.form.get('fileSize'))
+    fileSize = _positive_int(request.form.get('fileSize'))
+    if fileSize is None:
+        return Response(status=400, response='fileSize must be a positive integer.')
 
     if not checkSum:
         return Response(status=400)
@@ -427,7 +489,7 @@ def upload_videoChunked():
         return Response(status=400)
 
     filetype = fileName.split('.')[-1]
-    if not filetype in SUPPORTED_FILE_TYPES:
+    if filetype.lower() not in SUPPORTED_FILE_TYPES:
         return Response(status=400)
 
     size_err = _check_upload_size(fileSize)
@@ -447,15 +509,9 @@ def upload_videoChunked():
     with open(tempPath, 'wb') as f:
         f.write(blob.read())
 
-    # Check if we have all chunks
-    chunk_files = []
-    for i in range(1, totalChunks + 1):
-        chunk_path = os.path.join(upload_directory, f"{checkSum}.part{i:04d}")
-        if os.path.exists(chunk_path):
-            chunk_files.append(chunk_path)
-
     # If we don't have all chunks yet, return 202
-    if len(chunk_files) != totalChunks:
+    chunk_files = _complete_chunk_set(upload_directory, checkSum, totalChunks)
+    if chunk_files is None:
         return Response(status=202)
 
     # All chunks received, reassemble the file
@@ -488,11 +544,15 @@ def upload_videoChunked():
                 os.remove(chunk_path)
         if os.path.exists(save_path):
             os.remove(save_path)
+        if isinstance(e, PermissionError):
+            raise  # the API's PermissionError handler logs it and explains the cause
+        logger.exception(f"Could not reassemble upload {save_path}: {e}")
         return Response(status=500, response="Error reassembling file")
 
     duplicate = _reject_duplicate(save_path)
     if duplicate:
         return duplicate
     _launch_scan_video(save_path, config, *_parse_upload_metadata(),
-                       uploaded_by=_current_uploader_id())
+                       uploaded_by=_current_uploader_id(),
+                       client_mtime=parse_client_mtime(request.form.get('lastModified')))
     return Response(status=201)

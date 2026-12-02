@@ -47,9 +47,10 @@ from ..models import (CustomTag, FolderRule, GameMetadata, Image, ImageFolderRul
                       ImageTagLink, UploadToken, User, Video, VideoInfo, VideoTagLink)
 from . import api
 from .decorators import json_body, require_perm
-from .helpers import sanitize_upload_folder, secure_filename
+from .helpers import parse_client_mtime, sanitize_upload_folder, secure_filename
 from .image import SUPPORTED_IMAGE_TYPES, _launch_scan_image
-from .upload import _check_upload_size, _launch_scan_video, _parse_upload_metadata, _reject_duplicate
+from .upload import (_check_upload_size, _launch_scan_video, _parse_chunk_numbers, _parse_upload_metadata,
+                     _positive_int, _reject_duplicate)
 
 # Identifies a Fireshare upload token on sight, the way `ghp_` does for GitHub.
 # Secret scanners and log filters can key on it, and a user who pastes the wrong
@@ -354,11 +355,6 @@ def delete_upload_token(token_id):
 # they file it, or how they attribute it.
 # ---------------------------------------------------------------------------
 
-# A cap on totalChunks. Every chunk is one request and one file on disk, so an
-# absurd value is a way to make the server create a great many of both.
-MAX_CHUNKS = 20000
-
-
 def _resolve_game_id(game_id):
     """The game to link the upload to, from `game_id` or a `game` name.
 
@@ -463,6 +459,8 @@ def _prepare_upload(raw_filename, file_size):
         'tag_ids': tag_ids,
         'game_id': game_id,
         'title': title,
+        # The chunked route sends this with every part, so the final one has it.
+        'client_mtime': parse_client_mtime(request.form.get('lastModified')),
     }, None
 
 
@@ -471,13 +469,14 @@ def _finish_upload(plan, save_path, token_user):
     if plan['media_type'] == 'image':
         _launch_scan_image(save_path, plan['config'], game_id=plan['game_id'],
                            tag_ids=plan['tag_ids'], title=plan['title'],
-                           uploaded_by=token_user.id)
+                           uploaded_by=token_user.id, client_mtime=plan['client_mtime'])
     else:
         duplicate = _reject_duplicate(save_path)
         if duplicate:
             return duplicate
         _launch_scan_video(save_path, plan['config'], plan['tag_ids'], plan['game_id'],
-                           plan['title'], uploaded_by=token_user.id)
+                           plan['title'], uploaded_by=token_user.id,
+                           client_mtime=plan['client_mtime'])
 
     logger.info(
         f"Token upload: {plan['media_type']} '{os.path.basename(save_path)}' into "
@@ -503,6 +502,8 @@ def token_upload(token_user):
       game_id   optional Fireshare game id, or
       game      optional game name, resolved against existing games
       tag_ids   optional comma-separated tag ids
+      lastModified  optional original modified time, ms since the epoch; the
+                    item's date when the file carries none of its own
     """
     if 'file' not in request.files:
         return Response(status=400, response='A "file" part is required.')
@@ -523,22 +524,6 @@ def token_upload(token_user):
     return _finish_upload(plan, save_path, token_user)
 
 
-def _positive_int(value, maximum=None):
-    """A positive int from form input, or None.
-
-    The browser-facing chunked routes call int() straight on the form value,
-    which turns a malformed request into a 500. A token route is driven by
-    somebody else's code, so bad input is expected and answered with a 400.
-    """
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return None
-    if parsed < 1 or (maximum is not None and parsed > maximum):
-        return None
-    return parsed
-
-
 @api.route('/api/upload/token/chunked', methods=['POST'])
 @upload_token_required
 def token_upload_chunked(token_user):
@@ -556,18 +541,15 @@ def token_upload_chunked(token_user):
       checkSum     caller-chosen id grouping the chunks, [A-Za-z0-9_-] (required)
       fileName     the finished file's name; its extension picks video or image (required)
       fileSize     the finished file's size in bytes, verified after reassembly (required)
-      title / folder / game_id / game / tag_ids as for /api/upload/token
+      title / folder / game_id / game / tag_ids / lastModified as for /api/upload/token
     """
     if 'blob' not in request.files:
         return Response(status=400, response='A "blob" part is required.')
     blob = request.files['blob']
 
-    total_chunks = _positive_int(request.form.get('totalChunks'), MAX_CHUNKS)
-    if not total_chunks:
-        return Response(status=400, response=f'totalChunks must be between 1 and {MAX_CHUNKS}.')
-    chunk_part = _positive_int(request.form.get('chunkPart'), total_chunks)
-    if not chunk_part:
-        return Response(status=400, response='chunkPart must be between 1 and totalChunks.')
+    chunk_part, total_chunks, chunk_error = _parse_chunk_numbers()
+    if chunk_error:
+        return chunk_error
     file_size = _positive_int(request.form.get('fileSize'))
     if file_size is None:
         return Response(status=400, response='fileSize must be a positive integer.')
